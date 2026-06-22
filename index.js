@@ -10,7 +10,8 @@ const app = express();
 const PORT = process.env.PORT || 3001;
 const DB_FILE = path.join(__dirname, 'tickets.json');
 
-app.use(cors({ origin: process.env.FRONTEND_URL || '*' }));
+app.use(cors({ origin: '*' }));
+app.options('*', cors());
 app.use(express.json());
 
 // --- Simple JSON file database ---
@@ -29,12 +30,17 @@ function nextId(tickets) {
   return 'TKT-' + String(max + 1).padStart(3, '0');
 }
 
-// --- Email transporter ---
+// --- Email transporter (cPanel SMTP) ---
 const transporter = nodemailer.createTransport({
-  service: process.env.EMAIL_SERVICE || 'gmail',
+  host: process.env.EMAIL_HOST || 'mail.halcyonmhgh.com',
+  port: parseInt(process.env.EMAIL_PORT || '465'),
+  secure: true,
   auth: {
     user: process.env.EMAIL_USER,
     pass: process.env.EMAIL_PASS,
+  },
+  tls: {
+    rejectUnauthorized: false,
   },
 });
 
