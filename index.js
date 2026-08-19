@@ -144,13 +144,8 @@ app.delete('/api/tickets/:id', (req, res) => {
   res.json({ success: true });
 });
 
-// WhatsApp bot
-const { router: whatsappRouter } = createWhatsAppRouter({
-  readTickets,
-  writeTickets,
-  nextId,
-  sendNotificationEmail,
-});
+// WhatsApp bot (logs repair jobs to jobs.xlsx — see whatsapp.js)
+const { router: whatsappRouter } = createWhatsAppRouter();
 app.use('/api/whatsapp', whatsappRouter);
 
 // Health check

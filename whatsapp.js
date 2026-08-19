@@ -1,28 +1,60 @@
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
+const ExcelJS = require('exceljs');
 
 // --- WhatsApp Cloud API (Meta) integration ---
-// Lets people submit and check on tickets straight from a WhatsApp chat.
-// Requires a Meta App with the WhatsApp product configured; see .env.example
-// for the required environment variables.
+// Lets field techs log a completed/incomplete repair job straight from a
+// WhatsApp chat. Each submission is appended as a row to jobs.xlsx on the
+// server. Requires a Meta App with the WhatsApp product configured; see
+// .env.example for the required environment variables.
+// This is independent of the /api/tickets/* system elsewhere in this repo.
 
 const GRAPH_API_VERSION = 'v19.0';
-const PRIORITIES = ['Low', 'Medium', 'High'];
+const JOBS_FILE = path.join(__dirname, 'jobs.xlsx');
+const SHEET_NAME = 'Jobs';
+const HEADERS = [
+  'Name',
+  'Repair Status',
+  'Location/Customer',
+  'Model Number',
+  'Serial Number',
+  'Scope of Work',
+  'Job Done',
+  'Submitted At',
+];
 
 // Per-phone-number conversation state. In-memory is fine here since it's a
-// short-lived guided flow (a handful of messages), same trade-off the JSON
-// ticket store already makes.
+// short-lived guided flow (a handful of messages).
 const conversations = new Map();
 
-function menuText() {
-  return (
-    "Hi! I'm the Halcyon MH ticketing bot. What would you like to do?\n\n" +
-    '1️⃣ Submit a new ticket\n' +
-    '2️⃣ Check a ticket status\n\n' +
-    'Reply with 1 or 2. You can type "menu" anytime to start over.'
-  );
+// Serializes writes to jobs.xlsx so two messages arriving close together
+// can't clobber each other's rows.
+let writeQueue = Promise.resolve();
+
+function greeting() {
+  return "Hi! I'm the Halcyon MH job log bot. Let's log a repair job.\n\nWhat's your name?";
 }
 
-function createWhatsAppRouter({ readTickets, writeTickets, nextId, sendNotificationEmail }) {
+async function appendJobRow(row) {
+  writeQueue = writeQueue.then(async () => {
+    const workbook = new ExcelJS.Workbook();
+    let sheet;
+    if (fs.existsSync(JOBS_FILE)) {
+      await workbook.xlsx.readFile(JOBS_FILE);
+      sheet = workbook.getWorksheet(SHEET_NAME) || workbook.addWorksheet(SHEET_NAME);
+      if (sheet.rowCount === 0) sheet.addRow(HEADERS);
+    } else {
+      sheet = workbook.addWorksheet(SHEET_NAME);
+      sheet.addRow(HEADERS);
+    }
+    sheet.addRow(row);
+    await workbook.xlsx.writeFile(JOBS_FILE);
+  });
+  return writeQueue;
+}
+
+function createWhatsAppRouter() {
   const router = express.Router();
 
   const token = process.env.WHATSAPP_TOKEN;
@@ -57,29 +89,15 @@ function createWhatsAppRouter({ readTickets, writeTickets, nextId, sendNotificat
     }
   }
 
-  async function notifyAdmin(ticket) {
+  async function notifyAdmin(job) {
     if (!adminNumber) return;
     await sendWhatsAppMessage(
       adminNumber,
-      `🎫 New ticket ${ticket.id}: ${ticket.title}\nPriority: ${ticket.priority}\nFrom: ${ticket.submittedBy || 'Unknown'}`
+      `🔧 Job logged by ${job.name}\n${job.status} — ${job.location}\nModel: ${job.model || '—'} / Serial: ${job.serial || '—'}`
     );
   }
 
-  async function handleMenu(from, text, reply) {
-    if (text === '1') {
-      conversations.set(from, { step: 'new_title', draft: {} });
-      await reply('Got it — what should the ticket title be?');
-      return;
-    }
-    if (text === '2') {
-      conversations.set(from, { step: 'status_id', draft: {} });
-      await reply('Sure — what\'s the ticket ID? (e.g. TKT-001)');
-      return;
-    }
-    await reply(menuText());
-  }
-
-  async function handleMessage(from, rawText, profileName) {
+  async function handleMessage(from, rawText) {
     const reply = (msg) => sendWhatsAppMessage(from, msg);
     const text = (rawText || '').trim();
     const lower = text.toLowerCase();
@@ -87,92 +105,97 @@ function createWhatsAppRouter({ readTickets, writeTickets, nextId, sendNotificat
     if (!text) return;
 
     if (lower === 'menu' || lower === 'cancel') {
-      conversations.set(from, { step: 'menu', draft: {} });
-      await reply(menuText());
+      conversations.set(from, { step: 'name', draft: {} });
+      await reply(greeting());
       return;
     }
 
-    const convo = conversations.get(from);
+    let convo = conversations.get(from);
+    if (!convo) {
+      convo = { step: 'name', draft: {} };
+      conversations.set(from, convo);
+      await reply(greeting());
+      return;
+    }
 
-    if (!convo || convo.step === 'menu') {
-      if (!convo) {
-        conversations.set(from, { step: 'menu', draft: {} });
-        await reply(menuText());
+    if (convo.step === 'name') {
+      convo.draft.name = text;
+      convo.step = 'status';
+      await reply('Was the repair completed? Reply 1 for Completed, or 2 for Not Completed.');
+      return;
+    }
+
+    if (convo.step === 'status') {
+      let status;
+      if (text === '1' || lower === 'completed') status = 'Completed';
+      else if (text === '2' || lower === 'not completed' || lower === 'incomplete') status = 'Not Completed';
+      if (!status) {
+        await reply('Please reply 1 for Completed, or 2 for Not Completed.');
         return;
       }
-      await handleMenu(from, text, reply);
+      convo.draft.status = status;
+      convo.step = 'location';
+      await reply("What's the location or customer name?");
       return;
     }
 
-    if (convo.step === 'new_title') {
-      convo.draft.title = text;
-      convo.step = 'new_desc';
-      await reply('Add a description, or reply "skip" to leave it blank.');
+    if (convo.step === 'location') {
+      convo.draft.location = text;
+      convo.step = 'model';
+      await reply('Model number? Reply "skip" if not applicable.');
       return;
     }
 
-    if (convo.step === 'new_desc') {
-      convo.draft.desc = lower === 'skip' ? '' : text;
-      convo.step = 'new_priority';
-      await reply('What priority — Low, Medium, or High?');
+    if (convo.step === 'model') {
+      convo.draft.model = lower === 'skip' ? '' : text;
+      convo.step = 'serial';
+      await reply('Serial number? Reply "skip" if not applicable.');
       return;
     }
 
-    if (convo.step === 'new_priority') {
-      const match = PRIORITIES.find((p) => p.toLowerCase() === lower);
-      if (!match) {
-        await reply('Please reply with Low, Medium, or High.');
-        return;
-      }
-      const tickets = readTickets();
-      const ticket = {
-        id: nextId(tickets),
-        title: convo.draft.title.trim(),
-        desc: (convo.draft.desc || '').trim(),
-        project: '',
-        priority: match,
-        status: 'To Do',
-        due: '',
-        submittedBy: profileName || from,
-        submitterEmail: '',
-        submitterPhone: from,
-        source: 'whatsapp',
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      tickets.unshift(ticket);
-      writeTickets(tickets);
-      await sendNotificationEmail(ticket);
-      await notifyAdmin(ticket);
+    if (convo.step === 'serial') {
+      convo.draft.serial = lower === 'skip' ? '' : text;
+      convo.step = 'scope';
+      await reply("What's the scope of work?");
+      return;
+    }
+
+    if (convo.step === 'scope') {
+      convo.draft.scope = text;
+      convo.step = 'job_done';
+      await reply('Finally, describe the job that was done.');
+      return;
+    }
+
+    if (convo.step === 'job_done') {
+      convo.draft.jobDone = text;
+      const job = convo.draft;
+      await appendJobRow([
+        job.name,
+        job.status,
+        job.location,
+        job.model,
+        job.serial,
+        job.scope,
+        job.jobDone,
+        new Date().toISOString(),
+      ]);
+      await notifyAdmin(job);
       conversations.delete(from);
-      await reply(`✅ Ticket ${ticket.id} created! We'll follow up soon.\n\nType "menu" to do something else.`);
+      await reply('✅ Job logged. Type "menu" to log another job.');
       return;
     }
 
-    if (convo.step === 'status_id') {
-      const tickets = readTickets();
-      const ticket = tickets.find((t) => (t.id || '').toLowerCase() === lower);
-      conversations.delete(from);
-      if (!ticket) {
-        await reply(`I couldn't find a ticket with ID "${text}". Type "menu" to try again.`);
-        return;
-      }
-      await reply(
-        `${ticket.id}: ${ticket.title}\nStatus: ${ticket.status}\nPriority: ${ticket.priority}\n\nType "menu" for more options.`
-      );
-      return;
-    }
-
-    conversations.set(from, { step: 'menu', draft: {} });
-    await reply(menuText());
+    conversations.set(from, { step: 'name', draft: {} });
+    await reply(greeting());
   }
 
   // Webhook verification (Meta calls this once when you configure the webhook URL)
   router.get('/webhook', (req, res) => {
     const mode = req.query['hub.mode'];
-    const token = req.query['hub.verify_token'];
+    const challengeToken = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
-    if (mode === 'subscribe' && token === verifyToken) {
+    if (mode === 'subscribe' && challengeToken === verifyToken) {
       return res.status(200).send(challenge);
     }
     res.sendStatus(403);
@@ -189,12 +212,18 @@ function createWhatsAppRouter({ readTickets, writeTickets, nextId, sendNotificat
       const message = value?.messages?.[0];
       if (!message || message.type !== 'text') return;
 
-      const from = message.from;
-      const profileName = value.contacts?.[0]?.profile?.name;
-      await handleMessage(from, message.text?.body, profileName);
+      await handleMessage(message.from, message.text?.body);
     } catch (e) {
       console.error('WhatsApp webhook error:', e.message);
     }
+  });
+
+  // Admin: download the logged jobs as an .xlsx file
+  router.get('/jobs.xlsx', (req, res) => {
+    const secret = req.headers['x-admin-secret'];
+    if (secret !== process.env.ADMIN_SECRET) return res.status(401).json({ error: 'Unauthorized' });
+    if (!fs.existsSync(JOBS_FILE)) return res.status(404).json({ error: 'No jobs logged yet' });
+    res.download(JOBS_FILE, 'jobs.xlsx');
   });
 
   return { router, sendWhatsAppMessage };
