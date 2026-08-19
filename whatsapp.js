@@ -5,17 +5,16 @@ const ExcelJS = require('exceljs');
 
 // --- WhatsApp Cloud API (Meta) integration ---
 // Lets field techs log a completed/incomplete repair job straight from a
-// WhatsApp chat. Each submission is appended as a row to jobs.xlsx on the
-// server. Requires a Meta App with the WhatsApp product configured; see
+// WhatsApp chat. Each submission is appended as a row to jobs.xlsx, on a
+// "Completed" or "Not Completed" worksheet depending on the job's status.
+// Requires a Meta App with the WhatsApp product configured; see
 // .env.example for the required environment variables.
 // This is independent of the /api/tickets/* system elsewhere in this repo.
 
 const GRAPH_API_VERSION = 'v19.0';
 const JOBS_FILE = path.join(__dirname, 'jobs.xlsx');
-const SHEET_NAME = 'Jobs';
 const HEADERS = [
   'Name',
-  'Repair Status',
   'Location/Customer',
   'Model Number',
   'Serial Number',
@@ -36,16 +35,15 @@ function greeting() {
   return "Hi! I'm the Halcyon MH job log bot. Let's log a repair job.\n\nWhat's your name?";
 }
 
-async function appendJobRow(row) {
+async function appendJobRow(sheetName, row) {
   writeQueue = writeQueue.then(async () => {
     const workbook = new ExcelJS.Workbook();
-    let sheet;
     if (fs.existsSync(JOBS_FILE)) {
       await workbook.xlsx.readFile(JOBS_FILE);
-      sheet = workbook.getWorksheet(SHEET_NAME) || workbook.addWorksheet(SHEET_NAME);
-      if (sheet.rowCount === 0) sheet.addRow(HEADERS);
-    } else {
-      sheet = workbook.addWorksheet(SHEET_NAME);
+    }
+    let sheet = workbook.getWorksheet(sheetName);
+    if (!sheet) {
+      sheet = workbook.addWorksheet(sheetName);
       sheet.addRow(HEADERS);
     }
     sheet.addRow(row);
@@ -170,9 +168,8 @@ function createWhatsAppRouter() {
     if (convo.step === 'job_done') {
       convo.draft.jobDone = text;
       const job = convo.draft;
-      await appendJobRow([
+      await appendJobRow(job.status, [
         job.name,
-        job.status,
         job.location,
         job.model,
         job.serial,
