@@ -5,6 +5,7 @@ const nodemailer = require('nodemailer');
 const { v4: uuidv4 } = require('uuid');
 const fs = require('fs');
 const path = require('path');
+const { createWhatsAppRouter } = require('./whatsapp');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -142,6 +143,10 @@ app.delete('/api/tickets/:id', (req, res) => {
   writeTickets(tickets);
   res.json({ success: true });
 });
+
+// WhatsApp bot (logs repair jobs to jobs.xlsx — see whatsapp.js)
+const { router: whatsappRouter } = createWhatsAppRouter();
+app.use('/api/whatsapp', whatsappRouter);
 
 // Health check
 app.get('/api/health', (_, res) => res.json({ ok: true }));
